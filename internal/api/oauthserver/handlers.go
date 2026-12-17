@@ -3,6 +3,7 @@ package oauthserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -508,7 +509,7 @@ func (s *Server) handleRefreshTokenGrant(ctx context.Context, w http.ResponseWri
 		ClientID:     clientID,
 	})
 	if err != nil {
-		return err
+		return mapRefreshTokenErrorToOAuthError(err)
 	}
 
 	// Convert to OAuth-compliant response format (exclude user info for OAuth clients)
@@ -520,6 +521,38 @@ func (s *Server) handleRefreshTokenGrant(ctx context.Context, w http.ResponseWri
 	}
 
 	return shared.SendJSON(w, http.StatusOK, oauthResponse)
+}
+
+// mapRefreshTokenErrorToOAuthError converts token-service refresh errors into RFC 6749
+// OAuthError responses for /oauth/token while preserving committed transactions.
+func mapRefreshTokenErrorToOAuthError(err error) error {
+	var commitErr *storage.CommitWithError
+	if errors.As(err, &commitErr) && commitErr.Err != nil {
+		err = commitErr.Err
+	}
+
+	var oauthErr *apierrors.OAuthError
+	if errors.As(err, &oauthErr) {
+		return err
+	}
+
+	var httpErr *apierrors.HTTPError
+	if !errors.As(err, &httpErr) {
+		return err
+	}
+
+	switch httpErr.ErrorCode {
+	case apierrors.ErrorCodeRefreshTokenNotFound,
+		apierrors.ErrorCodeRefreshTokenAlreadyUsed,
+		apierrors.ErrorCodeSessionNotFound,
+		apierrors.ErrorCodeSessionExpired,
+		apierrors.ErrorCodeValidationFailed:
+		return apierrors.NewOAuthError("invalid_grant", httpErr.Message).WithInternalError(httpErr)
+	case apierrors.ErrorCodeUserBanned:
+		return apierrors.NewOAuthError("access_denied", httpErr.Message).WithInternalError(httpErr)
+	default:
+		return err
+	}
 }
 
 // getTokenService retrieves the token service from the server

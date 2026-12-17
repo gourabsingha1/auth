@@ -379,7 +379,23 @@ func (s *Service) RefreshTokenGrant(ctx context.Context, db *storage.Connection,
 						return apierrors.NewInternalServerError("%s", terr.Error())
 					}
 
-					if activeRefreshToken != nil && activeRefreshToken.Parent.String() == token.Token {
+					reuseUntil := token.UpdatedAt.Add(
+						time.Second * time.Duration(config.Security.RefreshTokenReuseInterval))
+					withinOAuthReuseInterval := config.Security.RefreshTokenReuseInterval > 0 && !s.now().After(reuseUntil)
+
+					if sessionClientID != nil {
+						// OAuth 2.1 client sessions tolerate only N-1 reuse within a non-zero reuse
+						// interval; any other revoked token replay terminates the session.
+						if activeRefreshToken != nil && activeRefreshToken.Parent.String() == token.Token && withinOAuthReuseInterval {
+							issuedToken = activeRefreshToken.Token
+						} else {
+							if terr := models.LogoutSession(tx, session.ID); terr != nil {
+								return apierrors.NewInternalServerError("destroying session after detected refresh token reuse failed").WithInternalError(terr)
+							}
+
+							return storage.NewCommitWithError(apierrors.NewBadRequestError(apierrors.ErrorCodeRefreshTokenAlreadyUsed, "Invalid Refresh Token: Already Used").WithInternalMessage("Possible abuse attempt: %v", token.ID))
+						}
+					} else if activeRefreshToken != nil && activeRefreshToken.Parent.String() == token.Token {
 						// Token was revoked, but it's the
 						// parent of the currently active one.
 						// This indicates that the client was
@@ -389,23 +405,16 @@ func (s *Service) RefreshTokenGrant(ctx context.Context, db *storage.Connection,
 						// active refresh token instead of
 						// creating a new one.
 						issuedToken = activeRefreshToken.Token
-					} else {
-						// For a revoked refresh token to be reused, it
-						// has to fall within the reuse interval.
-						reuseUntil := token.UpdatedAt.Add(
-							time.Second * time.Duration(config.Security.RefreshTokenReuseInterval))
-
-						if s.now().After(reuseUntil) {
-							// not OK to reuse this token
-							if config.Security.RefreshTokenRotationEnabled {
-								// Revoke all tokens in token family
-								if err := models.RevokeTokenFamily(tx, token); err != nil {
-									return apierrors.NewInternalServerError("%s", err.Error())
-								}
+					} else if s.now().After(reuseUntil) {
+						// not OK to reuse this token
+						if config.Security.RefreshTokenRotationEnabled {
+							// Revoke all tokens in token family
+							if err := models.RevokeTokenFamily(tx, token); err != nil {
+								return apierrors.NewInternalServerError("%s", err.Error())
 							}
-
-							return storage.NewCommitWithError(apierrors.NewBadRequestError(apierrors.ErrorCodeRefreshTokenAlreadyUsed, "Invalid Refresh Token: Already Used").WithInternalMessage("Possible abuse attempt: %v", token.ID))
 						}
+
+						return storage.NewCommitWithError(apierrors.NewBadRequestError(apierrors.ErrorCodeRefreshTokenAlreadyUsed, "Invalid Refresh Token: Already Used").WithInternalMessage("Possible abuse attempt: %v", token.ID))
 					}
 				}
 
@@ -504,7 +513,9 @@ func (s *Service) RefreshTokenGrant(ctx context.Context, db *storage.Connection,
 					// requests. This occurs more
 					// frequently than you can imagine, so
 					// it's an allowed reuse.
-					likelyNotSavedByClient := counterDifference == 1
+					// For OAuth 2.1 client sessions, N-1 tolerance only holds within the reuse
+					// interval (handled by likelyConcurrentRefreshes), never indefinitely.
+					likelyNotSavedByClient := counterDifference == 1 && sessionClientID == nil
 
 					// Concurrent refreshes occur when the
 					// client sends off multiple refresh
@@ -559,7 +570,7 @@ func (s *Service) RefreshTokenGrant(ctx context.Context, db *storage.Connection,
 							Counter:   *session.RefreshTokenCounter,
 						}).Encode(signingKey)
 
-					} else if config.Security.RefreshTokenRotationEnabled {
+					} else if config.Security.RefreshTokenRotationEnabled || sessionClientID != nil {
 						// Reuse is not allowed, in
 						// which case the whole session
 						// must go preventing any

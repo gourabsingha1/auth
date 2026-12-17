@@ -1403,3 +1403,206 @@ func TestGenerateAccessTokenAllowLowAAL(t *testing.T) {
 		require.Equal(t, now.Add(time.Second*time.Duration(config.JWT.Exp)).Unix(), expiresAt)
 	})
 }
+
+func (ts *RefreshTokenV2Suite) TestOAuthServerRefreshReuse() {
+	for _, tc := range []struct {
+		name            string
+		algVersion      int
+		rotationEnabled bool
+	}{
+		{name: "v1_rotation_enabled", algVersion: 1, rotationEnabled: true},
+		{name: "v1_rotation_disabled", algVersion: 1, rotationEnabled: false},
+		{name: "v2_rotation_enabled", algVersion: 2, rotationEnabled: true},
+		{name: "v2_rotation_disabled", algVersion: 2, rotationEnabled: false},
+	} {
+		ts.Run(tc.name, func() {
+			config := ts.config()
+			config.Security.RefreshTokenAlgorithmVersion = tc.algVersion
+			config.Security.RefreshTokenRotationEnabled = tc.rotationEnabled
+			config.Security.RefreshTokenReuseInterval = 10
+			config.Security.RefreshTokenAllowReuse = false
+
+			clock := time.Now()
+			srv := NewService(config, &panicHookManager{})
+			srv.SetTimeFunc(func() time.Time { return clock })
+
+			oauthClient := &models.OAuthServerClient{
+				ID:               uuid.Must(uuid.NewV4()),
+				RegistrationType: "dynamic",
+				ClientType:       models.OAuthServerClientTypePublic,
+				RedirectURIs:     "https://example.com/callback",
+				GrantTypes:       "authorization_code,refresh_token",
+			}
+			require.NoError(ts.T(), models.CreateOAuthServerClient(ts.Conn, oauthClient))
+
+			req, err := http.NewRequest("POST", "https://example.com/oauth/token", nil)
+			require.NoError(ts.T(), err)
+			req = req.WithContext(context.Background())
+
+			initial, err := srv.IssueRefreshToken(
+				req,
+				make(http.Header),
+				ts.Conn,
+				ts.User,
+				models.OAuthProviderAuthorizationCode,
+				models.GrantParams{OAuthClientID: &oauthClient.ID},
+			)
+			require.NoError(ts.T(), err)
+			r1 := initial.RefreshToken
+
+			// Rotate R1 -> R2.
+			clock = clock.Add(2 * time.Second)
+			rotated, err := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+				RefreshToken: r1,
+				ClientID:     &oauthClient.ID,
+			})
+			require.NoError(ts.T(), err)
+			r2 := rotated.RefreshToken
+			require.NotEqual(ts.T(), r1, r2)
+
+			// Replaying R1 within the reuse interval succeeds and returns R2.
+			clock = clock.Add(3 * time.Second)
+			within, err := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+				RefreshToken: r1,
+				ClientID:     &oauthClient.ID,
+			})
+			require.NoError(ts.T(), err)
+			require.Equal(ts.T(), r2, within.RefreshToken)
+
+			// Replaying R1 (N-1) past the reuse interval fails and revokes the OAuth session.
+			clock = clock.Add(15 * time.Second)
+			_, replayErr := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+				RefreshToken: r1,
+				ClientID:     &oauthClient.ID,
+			})
+			require.Error(ts.T(), replayErr)
+
+			// The active refresh token R2 must also be rejected because the session was destroyed.
+			_, afterErr := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+				RefreshToken: r2,
+				ClientID:     &oauthClient.ID,
+			})
+			require.Error(ts.T(), afterErr)
+		})
+	}
+
+	ts.Run("v1_grandparent_replay_within_reuse_interval_revokes_session", func() {
+		config := ts.config()
+		config.Security.RefreshTokenAlgorithmVersion = 1
+		config.Security.RefreshTokenRotationEnabled = true
+		config.Security.RefreshTokenReuseInterval = 10
+		config.Security.RefreshTokenAllowReuse = false
+
+		clock := time.Now()
+		srv := NewService(config, &panicHookManager{})
+		srv.SetTimeFunc(func() time.Time { return clock })
+
+		oauthClient := &models.OAuthServerClient{
+			ID:               uuid.Must(uuid.NewV4()),
+			RegistrationType: "dynamic",
+			ClientType:       models.OAuthServerClientTypePublic,
+			RedirectURIs:     "https://example.com/callback",
+			GrantTypes:       "authorization_code,refresh_token",
+		}
+		require.NoError(ts.T(), models.CreateOAuthServerClient(ts.Conn, oauthClient))
+
+		req, err := http.NewRequest("POST", "https://example.com/oauth/token", nil)
+		require.NoError(ts.T(), err)
+		req = req.WithContext(context.Background())
+
+		res1, err := srv.IssueRefreshToken(
+			req,
+			make(http.Header),
+			ts.Conn,
+			ts.User,
+			models.OAuthProviderAuthorizationCode,
+			models.GrantParams{OAuthClientID: &oauthClient.ID},
+		)
+		require.NoError(ts.T(), err)
+		r1 := res1.RefreshToken
+
+		clock = clock.Add(1 * time.Second)
+		res2, err := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: r1,
+			ClientID:     &oauthClient.ID,
+		})
+		require.NoError(ts.T(), err)
+
+		clock = clock.Add(1 * time.Second)
+		res3, err := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: res2.RefreshToken,
+			ClientID:     &oauthClient.ID,
+		})
+		require.NoError(ts.T(), err)
+
+		// Replay grandparent R1 while still inside the 10s reuse window.
+		clock = clock.Add(1 * time.Second)
+		_, replayErr := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: r1,
+			ClientID:     &oauthClient.ID,
+		})
+		require.Error(ts.T(), replayErr)
+
+		// Active token R3 must now be rejected because the session was destroyed.
+		_, afterErr := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: res3.RefreshToken,
+			ClientID:     &oauthClient.ID,
+		})
+		require.Error(ts.T(), afterErr)
+	})
+
+	ts.Run("v1_zero_reuse_interval_rejects_immediate_parent_replay", func() {
+		config := ts.config()
+		config.Security.RefreshTokenAlgorithmVersion = 1
+		config.Security.RefreshTokenRotationEnabled = true
+		config.Security.RefreshTokenReuseInterval = 0
+		config.Security.RefreshTokenAllowReuse = false
+
+		clock := time.Now()
+		srv := NewService(config, &panicHookManager{})
+		srv.SetTimeFunc(func() time.Time { return clock })
+
+		oauthClient := &models.OAuthServerClient{
+			ID:               uuid.Must(uuid.NewV4()),
+			RegistrationType: "dynamic",
+			ClientType:       models.OAuthServerClientTypePublic,
+			RedirectURIs:     "https://example.com/callback",
+			GrantTypes:       "authorization_code,refresh_token",
+		}
+		require.NoError(ts.T(), models.CreateOAuthServerClient(ts.Conn, oauthClient))
+
+		req, err := http.NewRequest("POST", "https://example.com/oauth/token", nil)
+		require.NoError(ts.T(), err)
+		req = req.WithContext(context.Background())
+
+		res1, err := srv.IssueRefreshToken(
+			req,
+			make(http.Header),
+			ts.Conn,
+			ts.User,
+			models.OAuthProviderAuthorizationCode,
+			models.GrantParams{OAuthClientID: &oauthClient.ID},
+		)
+		require.NoError(ts.T(), err)
+		r1 := res1.RefreshToken
+
+		res2, err := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: r1,
+			ClientID:     &oauthClient.ID,
+		})
+		require.NoError(ts.T(), err)
+
+		// Replay R1 at the exact same timestamp when reuse interval is 0.
+		_, replayErr := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: r1,
+			ClientID:     &oauthClient.ID,
+		})
+		require.Error(ts.T(), replayErr)
+
+		_, afterErr := srv.RefreshTokenGrant(context.Background(), ts.Conn, req, make(http.Header), RefreshTokenGrantParams{
+			RefreshToken: res2.RefreshToken,
+			ClientID:     &oauthClient.ID,
+		})
+		require.Error(ts.T(), afterErr)
+	})
+}
