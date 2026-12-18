@@ -471,6 +471,9 @@ func NewAPIWithVersion(globalConfig *conf.GlobalConfiguration, db *storage.Conne
 			// OAuth Token endpoint (public, with client authentication)
 			r.With(api.requireOAuthClientAuth).Post("/token", api.oauthServer.OAuthToken)
 
+			// OAuth Token Revocation endpoint (RFC 7009, with client authentication)
+			r.With(api.requireOAuthClientAuth).Post("/revoke", api.oauthServer.OAuthRevoke)
+
 			// OIDC UserInfo endpoint (requires user authentication via Bearer token)
 			r.With(api.requireAuthenticationAllowOAuthClient).Get("/userinfo", api.oauthServer.OAuthUserInfo)
 

@@ -38,12 +38,14 @@ func (a *API) WellKnownJwks(w http.ResponseWriter, r *http.Request) error {
 // Since OIDC Discovery extends RFC 8414, a single response structure satisfies both specifications.
 type OpenIDConfigurationResponse struct {
 	// Core Discovery Fields (Required by both OIDC and OAuth 2.0)
-	Issuer                string `json:"issuer"`
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
-	TokenEndpoint         string `json:"token_endpoint"`
-	JWKSURL               string `json:"jwks_uri"`
-	UserInfoEndpoint      string `json:"userinfo_endpoint,omitempty"` // OIDC-specific
-	RegistrationEndpoint  string `json:"registration_endpoint,omitempty"`
+	Issuer                                 string   `json:"issuer"`
+	AuthorizationEndpoint                  string   `json:"authorization_endpoint"`
+	TokenEndpoint                          string   `json:"token_endpoint"`
+	JWKSURL                                string   `json:"jwks_uri"`
+	UserInfoEndpoint                       string   `json:"userinfo_endpoint,omitempty"` // OIDC-specific
+	RevocationEndpoint                     string   `json:"revocation_endpoint,omitempty"`
+	RevocationEndpointAuthMethodsSupported []string `json:"revocation_endpoint_auth_methods_supported,omitempty"`
+	RegistrationEndpoint                   string   `json:"registration_endpoint,omitempty"`
 
 	// Supported Parameters
 	ScopesSupported                   []string `json:"scopes_supported,omitempty"`
@@ -73,11 +75,13 @@ func (a *API) WellKnownOpenID(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	response := OpenIDConfigurationResponse{
-		Issuer:                config.JWT.Issuer,
-		AuthorizationEndpoint: issuer + "/oauth/authorize",
-		TokenEndpoint:         issuer + "/oauth/token",
-		JWKSURL:               issuer + "/.well-known/jwks.json",
-		UserInfoEndpoint:      issuer + "/oauth/userinfo",
+		Issuer:                                 config.JWT.Issuer,
+		AuthorizationEndpoint:                  issuer + "/oauth/authorize",
+		TokenEndpoint:                          issuer + "/oauth/token",
+		JWKSURL:                                issuer + "/.well-known/jwks.json",
+		UserInfoEndpoint:                       issuer + "/oauth/userinfo",
+		RevocationEndpoint:                     issuer + "/oauth/revoke",
+		RevocationEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "none"},
 
 		// OAuth 2.1 / OIDC Supported Features
 		ResponseTypesSupported:            []string{"code"},

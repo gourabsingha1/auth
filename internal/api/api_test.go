@@ -102,6 +102,15 @@ func TestDisabledFeatureReturnsJSON(t *testing.T) {
 			},
 		},
 		{
+			name:      "OAuthServer disabled returns JSON on /oauth/revoke",
+			method:    http.MethodPost,
+			path:      "http://localhost/oauth/revoke",
+			errorCode: apierrors.ErrorCodeFeatureDisabled,
+			setup: func(c *conf.GlobalConfiguration) {
+				c.OAuthServer.Enabled = false
+			},
+		},
+		{
 			name:      "OAuthServer disabled returns JSON on /oauth/clients/register",
 			method:    http.MethodPost,
 			path:      "http://localhost/oauth/clients/register",
